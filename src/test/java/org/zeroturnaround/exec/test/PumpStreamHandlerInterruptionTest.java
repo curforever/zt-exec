@@ -16,6 +16,7 @@ package org.zeroturnaround.exec.test;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
@@ -76,17 +77,62 @@ public class PumpStreamHandlerInterruptionTest {
     Assert.assertFalse(Thread.currentThread().isInterrupted());
   }
 
-  @Test public void preservesPendingInterruptWithoutStreams() throws Exception {
-    AtomicBoolean interrupted = new AtomicBoolean();
+  @Test public void preservesInterruptWhileJoiningBlockedInput() throws Exception {
+    CountDownLatch reading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    InputStream input = new InputStream() {
+      @Override public int read() {
+        reading.countDown();
+        while (true) {
+          try {
+            release.await();
+            return -1;
+          }
+          catch (InterruptedException ignored) {
+            // Keep stop() blocked in the input join until the caller is interrupted.
+          }
+        }
+      }
+    };
+    ExposedHandler handler = new ExposedHandler(input);
+    handler.setProcessInputStream(new ByteArrayOutputStream());
+    Thread pump = handler.pumps()[0];
+    AtomicBoolean preserved = new AtomicBoolean();
     Thread caller = new Thread(() -> {
-      Thread.currentThread().interrupt();
-      new PumpStreamHandler(null, null).stop();
-      interrupted.set(Thread.currentThread().isInterrupted());
+      handler.stop();
+      preserved.set(Thread.currentThread().isInterrupted());
     });
-    caller.start();
-    caller.join(5000);
-    Assert.assertFalse(caller.isAlive());
-    Assert.assertTrue(interrupted.get());
+    try {
+      handler.start();
+      Assert.assertTrue("Input pump did not enter read", reading.await(5, TimeUnit.SECONDS));
+      caller.start();
+      interruptDuringJoin(caller);
+      caller.join(5000);
+      Assert.assertTrue("Caller interrupt was swallowed", preserved.get());
+      Assert.assertTrue("Input pump finished before release", pump.isAlive());
+    }
+    finally {
+      release.countDown();
+      if (caller.isAlive()) caller.interrupt();
+      caller.join(5000);
+      pump.join(5000);
+    }
+    Assert.assertFalse("Cleanup left caller running", caller.isAlive());
+    Assert.assertFalse("Cleanup left input pump running", pump.isAlive());
+  }
+
+  private static void interruptDuringJoin(Thread caller) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (caller.isAlive() && System.nanoTime() < deadline) {
+      for (StackTraceElement frame : caller.getStackTrace()) {
+        if (Thread.class.getName().equals(frame.getClassName()) && "join".equals(frame.getMethodName())) {
+          caller.interrupt();
+          return;
+        }
+      }
+      Thread.yield();
+    }
+    Assert.fail("Caller did not enter Thread.join");
   }
 
   private void checkInterruption(boolean input, boolean output, boolean error,
@@ -126,11 +172,7 @@ public class PumpStreamHandlerInterruptionTest {
       }
       caller.start();
       if (!pending) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (caller.getState() != Thread.State.WAITING && caller.isAlive()
-            && System.nanoTime() < deadline) Thread.yield();
-        Assert.assertEquals("Caller did not enter join", Thread.State.WAITING, caller.getState());
-        caller.interrupt();
+        interruptDuringJoin(caller);
       }
       Assert.assertTrue("stop blocked on a later pump", stopped.await(5, TimeUnit.SECONDS));
       Assert.assertNull(failure.get());
@@ -154,16 +196,18 @@ public class PumpStreamHandlerInterruptionTest {
         if (pump != null) {
           pump.interrupt();
           pump.join(5000);
-          Assert.assertFalse("Cleanup left a pump running", pump.isAlive());
         }
       }
       for (InterruptiblePipe pipe : pipes) pipe.close();
-      Assert.assertFalse("Cleanup left caller running", caller.isAlive());
+    }
+    Assert.assertFalse("Cleanup left caller running", caller.isAlive());
+    for (Thread pump : pumps) {
+      if (pump != null) Assert.assertFalse("Cleanup left a pump running", pump.isAlive());
     }
   }
 
   private static class ExposedHandler extends PumpStreamHandler {
-    ExposedHandler(PipedInputStream input) {
+    ExposedHandler(InputStream input) {
       super(new ByteArrayOutputStream(), new ByteArrayOutputStream(), input);
     }
 
